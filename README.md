@@ -33,12 +33,12 @@ The Orderbook project is a comprehensive order matching system that handles:
 
 ### Key Features
 
-✅ Fast order matching algorithm<br>
-✅ Support for complex order types<br>
-✅ Automatic order pruning for GoodForDay orders<br>
-✅ Thread-safe concurrent operations<br>
-✅ Detailed trade information and reporting<br>
-✅ Clean, extensible C++20 design<br>
+Fast order matching algorithm<br>
+Support for complex order types<br>
+Automatic order pruning for GoodForDay orders<br>
+Thread-safe concurrent operations<br>
+Detailed trade information and reporting<br>
+Clean, extensible C++20 design<br>
 
 ---
 
