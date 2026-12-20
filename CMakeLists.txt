@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.25) # 3.25 is the first CMake that knows CXX_STANDARD 26
 project(Orderbook)
 
 set(CMAKE_CXX_STANDARD 26)
@@ -34,6 +34,8 @@ add_test(NAME OrderbookTest COMMAND OrderbookTest
 
 
 # Terminal market view (simulator + live metrics). Run: ./OrderbookTUI  (or --snapshot 3)
+# POSIX only (sockets, getrusage), so it is skipped on Windows.
+if(NOT WIN32)
 set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -46,3 +48,4 @@ FetchContent_MakeAvailable(ftxui)
 add_executable(OrderbookTUI Tui/main.cpp Orderbook.cpp)
 target_include_directories(OrderbookTUI PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Tui)
 target_link_libraries(OrderbookTUI PRIVATE ftxui::screen ftxui::dom ftxui::component)
+endif()

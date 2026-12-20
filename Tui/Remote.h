@@ -8,11 +8,14 @@
 #include "Simulator.h"
 
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -47,6 +50,9 @@ public:
         out.append(reinterpret_cast<const char*>(&v), sizeof v);
     }
 
+    // bool goes over the wire as one byte; reading one back never produces an invalid bool.
+    void Flag(bool& v) { std::uint8_t b = v ? 1 : 0; Pod(b); }
+
     template<class C> void Seq(C& c)
     {
         auto n = static_cast<std::uint32_t>(c.size());
@@ -69,6 +75,8 @@ public:
         std::memcpy(&v, data_.data(), sizeof v);
         data_.remove_prefix(sizeof v);
     }
+
+    void Flag(bool& v) { std::uint8_t b = 0; Pod(b); v = b != 0; }
 
     template<class C> void Seq(C& c)
     {
@@ -104,7 +112,7 @@ template<class Io> void Transfer(Io& io, Snapshot& s)
     io.Pod(st.buyVolume);
     io.Pod(st.sellVolume);
     io.Pod(st.notional);
-    io.Pod(st.hasTrade);
+    io.Flag(st.hasTrade);
     io.Pod(st.last);
     io.Pod(st.high);
     io.Pod(st.low);
@@ -123,14 +131,37 @@ template<class Io> void Transfer(Io& io, Snapshot& s)
 
     io.Pod(s.resting);
     io.Pod(s.rate);
-    io.Pod(s.stress);
-    io.Pod(s.paused);
+    io.Flag(s.stress);
+    io.Flag(s.paused);
     io.Pod(s.peakRssMb);
 }
 
 inline std::string Encode(Snapshot s) { Writer w; Transfer(w, s); return w.out; }
 
-inline bool Decode(std::string_view data, Snapshot& s) { Reader r{ data }; Transfer(r, s); return r.ok(); }
+// A decoded snapshot comes from another process, so check it before anything indexes with it.
+// Enums read from the wire can hold any value; the renderer assumes only valid ones.
+inline bool Valid(const Snapshot& s)
+{
+    const auto goodSide = [](Side x) { return x == Side::Buy || x == Side::Sell; };
+
+    if (s.stats.tape.size() > Stats::kKeep || s.stats.events.size() > Stats::kKeep) return false;
+    for (const Print& p : s.stats.tape)
+        if (!goodSide(p.aggressor)) return false;
+    for (const FlowEvent& e : s.stats.events)
+    {
+        const int op = static_cast<int>(e.op), outcome = static_cast<int>(e.outcome);
+        if (op < 0 || op >= kOps || outcome < 0 || outcome > static_cast<int>(Outcome::Modified) || !goodSide(e.side))
+            return false;
+    }
+    return true;
+}
+
+inline bool Decode(std::string_view data, Snapshot& s)
+{
+    Reader r{ data };
+    Transfer(r, s);
+    return r.ok() && Valid(s);
+}
 
 // ---- Sockets ---------------------------------------------------------------------------------
 
@@ -184,7 +215,47 @@ inline bool MakeAddress(const std::string& path, sockaddr_un& addr)
     return true;
 }
 
-// Returns a connected socket, or -1 if nothing is listening there.
+// True if the process on the other end of the socket runs as the same user as us. Stops a viewer
+// from trusting a socket that another local user planted, and a host from serving one.
+inline bool PeerIsMe(int fd)
+{
+#ifdef SO_PEERCRED
+    ucred cred{ };
+    socklen_t len = sizeof cred;
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 && cred.uid == ::geteuid();
+#else
+    uid_t uid = 0;
+    gid_t gid = 0;
+    return ::getpeereid(fd, &uid, &gid) == 0 && uid == ::geteuid();
+#endif
+}
+
+// Default socket: inside a directory only this user can enter (see PrepareSocketDir), not loose
+// in the shared /tmp where someone else could create the path first.
+inline std::string DefaultSocketPath()
+{
+    const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+    const std::string dir = runtime && *runtime ? runtime : "/tmp/orderbook-tui-" + std::to_string(::geteuid());
+    return dir + "/orderbook-tui.sock";
+}
+
+// Creates the socket's directory (mode 0700) if needed, and refuses it unless it is a real
+// directory (not a symlink) owned by this user that nobody else can enter.
+inline bool PrepareSocketDir(const std::string& socketPath, std::string& error)
+{
+    const std::string dir = socketPath.substr(0, socketPath.find_last_of('/'));
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) { error = dir + ": " + std::strerror(errno); return false; }
+
+    struct stat info{ };
+    if (::lstat(dir.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
+    {
+        error = dir + " must be a directory you own with mode 0700";
+        return false;
+    }
+    return true;
+}
+
+// Returns a connected socket, or -1 if nothing is listening there or it isn't ours.
 inline int ConnectTo(const std::string& path)
 {
     sockaddr_un addr;
@@ -192,7 +263,7 @@ inline int ConnectTo(const std::string& path)
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     NoSigpipe(fd);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) { ::close(fd); return -1; }
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || !PeerIsMe(fd)) { ::close(fd); return -1; }
     return fd;
 }
 
@@ -266,6 +337,7 @@ public:
             if (fds[0].revents & POLLIN)
                 if (const int c = ::accept(listenFd_, nullptr, nullptr); c >= 0)
                 {
+                    if (!PeerIsMe(c)) { ::close(c); continue; }
                     NoSigpipe(c);
                     timeval timeout{ 0, 200'000 }; // A stuck viewer must not stall everyone else.
                     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);

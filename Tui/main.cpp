@@ -3,7 +3,7 @@
 //   OrderbookTUI                      live view (also serves viewers, see --attach)
 //   OrderbookTUI --attach             in another window: draw the running host, no second engine
 //   OrderbookTUI --snapshot 3         run 3s headless, print one frame (also a quick benchmark)
-//   options: --socket PATH (default /tmp/orderbook-tui.sock)  --graphs (start on the graphs page)  --stress  --rate N  --seed N
+//   options: --socket PATH (default: a private per-user directory)  --graphs (start on the graphs page)  --stress  --rate N  --seed N
 //
 // Keys: + / - rate   s stress   p pause   r reset stats   g graphs page   q quit
 
@@ -593,7 +593,8 @@ int main(int argc, char** argv)
     int snapshotSeconds = 0;
     bool graphs = false;
     bool attach = false;
-    std::string socketPath = "/tmp/orderbook-tui.sock";
+    std::string socketPath;
+    bool customSocket = false;
     std::uint64_t seed = std::random_device{}();
     bool stress = false;
     int rate = 2'000;
@@ -605,11 +606,18 @@ int main(int argc, char** argv)
         if (arg == "--stress") stress = true;
         else if (arg == "--graphs") graphs = true;
         else if (arg == "--attach") attach = true;
-        else if (arg == "--socket" && hasValue) socketPath = argv[++i];
+        else if (arg == "--socket" && hasValue) { socketPath = argv[++i]; customSocket = true; }
         else if (arg == "--snapshot" && hasValue) snapshotSeconds = std::stoi(argv[++i]);
         else if (arg == "--rate" && hasValue) rate = std::stoi(argv[++i]);
         else if (arg == "--seed" && hasValue) seed = std::stoull(argv[++i]);
         else { std::cerr << "usage: OrderbookTUI [--attach] [--socket PATH] [--snapshot SECONDS] [--graphs] [--stress] [--rate N] [--seed N]\n"; return 2; }
+    }
+
+    if (!customSocket)
+    {
+        std::string error;
+        socketPath = DefaultSocketPath();
+        if (!PrepareSocketDir(socketPath, error)) { std::cerr << "Socket directory problem: " << error << "\n"; return 1; }
     }
 
     if (attach)

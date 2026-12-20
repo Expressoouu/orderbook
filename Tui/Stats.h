@@ -21,7 +21,8 @@ constexpr int kOps = static_cast<int>(Op::Count);
 inline const char* OpName(Op op)
 {
     constexpr const char* names[] = { "GTC", "FAK", "FOK", "GFD", "MKT", "CANCEL", "MODIFY" };
-    return names[static_cast<int>(op)];
+    const int i = static_cast<int>(op);
+    return i >= 0 && i < kOps ? names[i] : "?"; // Bounds-checked: the value can come from a socket.
 }
 
 // Log-linear latency histogram (like HdrHistogram, ~12% bucket resolution): 8 sub-buckets per

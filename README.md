@@ -1,10 +1,17 @@
 # Orderbook: High-Performance C++ Order Matching Engine
 
-A sophisticated, production-grade order matching engine implemented in modern C++20. This project provides a complete implementation of an electronic order book system commonly used in financial trading platforms, exchanges, and market microstructure applications.
+A sophisticated, production-grade order matching engine implemented in modern C++ (C++26). This project provides a complete implementation of an electronic order book system commonly used in financial trading platforms, exchanges, and market microstructure applications.
+
+<p align="center">
+  <img src="docs/media/demo.gif" alt="30-second demo of the terminal market view: dashboard, then the 12-chart graphs page, then a stress burst" width="900">
+</p>
+
+<p align="center"><sub>The terminal market view (<a href="docs/media/demo.mp4">watch the 30-second demo as MP4</a>): a simulated market driving the engine, with live book depth, trades, latency percentiles and 12 rolling charts.</sub></p>
 
 ## 📋 Table of Contents
 
 - [Overview](#overview)
+- [Terminal Market View](#terminal-market-view)
 - [Project Structure](#project-structure)
 - [Core Components](#core-components)
 - [Order Types](#order-types)
@@ -30,6 +37,7 @@ The Orderbook project is a comprehensive order matching system that handles:
 - **Automatic Matching**: Real-time order matching with detailed trade information
 - **Thread-Safe Operations**: Built-in thread safety with mutex protection and background pruning threads
 - **Order Book Snapshot**: Retrieve current bid/ask levels with quantities and order counts
+- **Live Terminal Market View**: A simulated market, depth ladder, trade tape, latency percentiles and 12 live charts, viewable from one or several terminal windows
 
 ### Key Features
 
@@ -38,7 +46,156 @@ Support for complex order types<br>
 Automatic order pruning for GoodForDay orders<br>
 Thread-safe concurrent operations<br>
 Detailed trade information and reporting<br>
-Clean, extensible C++20 design<br>
+Clean, extensible C++26 design<br>
+Live terminal dashboard with latency and throughput metrics<br>
+
+---
+
+## Terminal Market View
+
+`OrderbookTUI` runs a simulated market against the engine and draws it live in the terminal, like a trading screen with an engine-performance panel attached. It exists to make the engine observable: you can watch the book move, and see what each operation costs while it happens.
+
+| Dashboard | Graphs |
+| --- | --- |
+| ![Dashboard](docs/media/dashboard.png) | ![Graphs](docs/media/graphs.png) |
+
+Under stress (`s`) the simulator drops its pacing and drives the engine as fast as it can:
+
+| Dashboard under stress | Graphs under stress |
+| --- | --- |
+| ![Dashboard under stress](docs/media/dashboard-stress.png) | ![Graphs under stress](docs/media/graphs-stress.png) |
+
+### Running it
+
+```bash
+cmake -S . -B build && cmake --build build   # first configure downloads FTXUI and googletest
+./build/OrderbookTUI                         # live view
+./build/OrderbookTUI --snapshot 3            # run 3 seconds headless and print one frame
+```
+
+Requires macOS or Linux (it uses POSIX sockets). Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--rate N` | Target operations per second when paced (default 2000) |
+| `--stress` | Start in stress mode (no pacing) |
+| `--graphs` | Start on the graphs page |
+| `--seed N` | Fix the random seed so a run is repeatable |
+| `--snapshot SECONDS` | Run headless for N seconds, print one frame, exit (also a quick benchmark) |
+| `--attach` | Viewer mode, see [Two windows](#two-windows-one-engine) |
+| `--socket PATH` | Socket for host and viewers (default: a private per-user directory) |
+
+Keys: `+` / `-` change the rate, `s` toggles stress, `p` pauses, `r` resets the statistics and charts, `g` switches between the dashboard and the graphs page, `q` quits.
+
+### Two windows, one engine
+
+The host process (plain `OrderbookTUI`) also serves its state over a Unix socket. In another terminal window, run:
+
+```bash
+./build/OrderbookTUI --attach --graphs
+```
+
+The viewer runs no engine and no simulator; it only draws what the host sends about ten times a second, and forwards `+ - s p r` back to the host, so either window can control the run. Several viewers can attach at once (for example one on the dashboard and one on the graphs). Each viewer builds its own chart history from the moment it attaches.
+
+The socket lives in a directory only your user can enter, and both ends verify that the process on the other side runs as the same user. Host and viewer must be the same build on the same machine, because the wire format is a raw memory dump rather than a portable protocol.
+
+### The simulator
+
+There is no real market feed, so a simulator produces the order flow:
+
+- The **mid price** follows a random walk that is gently pulled back toward 100.00 and occasionally enters a burst of higher volatility.
+- Most limit orders are placed several ticks behind the mid (so the book builds up near the spread). About 15% are placed through the mid, which is what produces trades.
+- Order sizes are log-normal: a median of about 20 and an occasional large order, capped at 1,000.
+- About 20% of operations are cancels and 8% are modifies, aimed at orders the simulator placed earlier. The rest are new orders, in the ratio 70 : 9 : 7 : 4 : 5 for GoodTillCancel : GoodForDay : FillAndKill : FillOrKill : Market.
+- **Paced** mode targets a fixed operations-per-second rate. **Stress** mode ignores the rate and runs flat out.
+
+Prices are shown in dollars; internally they are integer ticks of 0.01.
+
+### The dashboard
+
+**Depth.** The order book as a ladder. Asks (sell orders) are red above the spread, bids (buy orders) are green below it. For each price level: the price, the quantity resting there, and the *total* quantity from the best price outward. The bars show that cumulative total, so a steep bar means thick liquidity close to the spread. The row in the middle shows the current spread and mid price.
+
+**Trades.** The most recent trades, newest first. The price is the price of the resting order that was hit. The side is the *aggressor*, the order that crossed the book: `BUY` means a buyer lifted an offer, `SELL` means a seller hit a bid.
+
+**Order flow.** Every operation the engine receives, newest first, with its outcome:
+
+| Line | Meaning |
+| --- | --- |
+| `ADD GTC … rest` | The order was added and is now resting on the book |
+| `ADD GTC … trade` | The order matched against resting orders (it may still have a remainder resting) |
+| `ADD FAK … REJECT` | The book refused it: a FillAndKill with nothing to cross, a FillOrKill that could not be filled in full, or a Market order with an empty opposite side |
+| `CANCEL #n ok` | The order was removed |
+| `CANCEL #n stale` | The order was already gone (filled) by the time the cancel arrived |
+| `MODIFY` | The order was replaced (cancel plus re-add, so it loses its place in the queue) |
+
+**Market panel.**
+
+| Metric | What it shows |
+| --- | --- |
+| best bid / ask | The highest price a buyer will pay and the lowest a seller will accept |
+| spread | Ask minus bid, in price and in ticks. One tick is the tightest possible |
+| mid / microprice | Mid is the average of best bid and ask. Microprice weights each side by the *opposite* side's size, `(bid × askQty + ask × bidQty) / (bidQty + askQty)`, so it leans toward the thinner side, which is usually where the price moves next |
+| imbalance (top 5) | `(bidQty − askQty) / (bidQty + askQty)` over the best five levels of each side. +1 means only bids, −1 only asks. Positive ("bid heavy") means more buying interest near the top |
+| resting orders | Orders currently on the book, and how many price levels each side has |
+| last trade | Price and size of the most recent trade |
+| high / low | Highest and lowest trade price since the start (or the last reset) |
+| VWAP | Volume-weighted average price: total traded value divided by total traded quantity |
+| volume | Total quantity traded, split by which side was the aggressor |
+| trades | Number of matches that happened |
+| order:trade ratio | Operations (adds, cancels, modifies) per trade. High means most of the flow is passive quoting; low means most orders cross |
+| flow mix | The share of adds, cancels and modifies |
+| stale cancels | Share of cancels that arrived after the order had already been filled |
+| mid (sparkline) | The mid price over the recent past |
+
+**Performance panel.** One row per operation type (GTC, FAK, FOK, GFD, MKT, CANCEL, MODIFY):
+
+| Column | What it shows |
+| --- | --- |
+| count | Calls made |
+| p50 | Median latency of one call: half of all calls were faster than this |
+| p99 | 99% of calls were faster than this: the "bad but not rare" case |
+| p99.9 | The slow tail: 1 call in 1,000 is at least this slow |
+| max | The single slowest call. Exact, not bucketed |
+| trade% | Share of those calls that produced at least one trade |
+| rej% | Share the book refused (for CANCEL: the order was already gone) |
+
+Below the table: **mode** (paced rate, stress, or paused), **throughput** (operations per second, right now and averaged since the start), **operations** (total so far), **peak memory** (of the host process), and **integrity**, a continuous check that the book is never crossed (best bid must stay below best ask; if it ever fails, the line turns red and says `CROSSED BOOK`).
+
+### The graphs
+
+The graphs page shows 12 charts, each covering the last 60 seconds, with one point every 100 ms. The title of each chart gives the current value and the range of the vertical axis. Throughput, latency, reject rate and similar charts start at zero; mid price and spread follow the data; imbalance is fixed at −1 to +1; percentages are 0–100.
+
+| Chart | What it shows | How to read it |
+| --- | --- | --- |
+| **Mid price** | The average of best bid and ask, in dollars | The price path of the simulated market. The axis auto-scales, so small moves look large: read the range in the title |
+| **Spread (ticks)** | Ask minus bid, in ticks of 0.01 | 1 is a tight market. Spikes mean the book briefly thinned out at the top |
+| **Throughput** | Operations the engine completed per second (adds, cancels and modifies together) | Flat at the target rate when paced. In stress mode it shows the ceiling the engine can sustain |
+| **Latency p50** | Median time of one engine call during the last 100 ms | The typical cost of an operation. It reflects *recent* behaviour, not the whole run |
+| **Latency p99** | The 99th-percentile call time during the last 100 ms | The tail. Spikes here are slow outliers, for example a market order sweeping many levels, a FillOrKill scanning the book, or the engine lock being held by the UI's own snapshot |
+| **Imbalance (top 5)** | Bid size minus ask size, as a fraction of their sum, over the best five levels | Above zero: more buyers waiting near the top. Below zero: more sellers |
+| **Volume / s** | Quantity traded per second | How active the market is. Bursts line up with volatility bursts and stress mode |
+| **Resting orders** | Orders on the book right now | Climbs when adds outpace cancels and fills, which is what stress mode does |
+| **Reject rate** | Share of operations in the last interval that the book refused | Mostly FillAndKill/FillOrKill orders that could not execute, plus stale cancels. Roughly stable for a given order mix |
+| **Buy share of volume** | Share of traded quantity where the buyer was the aggressor | Around 50% is balanced; sustained values above it mean buyers are driving the price up |
+| **Orders per trade** | Operations per trade in the last interval | Low: much of the flow crosses the spread. High: mostly passive quotes and cancels |
+| **Depth (top 10 lvls)** | Total quantity within the ten best levels on both sides | How much liquidity is available near the price. Grows when the book fills up |
+
+The latency charts are computed from the *change* in the latency histograms over each interval. That is why they react to a stall within a second, where the table's whole-run percentiles would barely move.
+
+### Measured performance
+
+Measured on the author's MacBook Air with a Release build; treat these as indicative, not as a benchmark suite.
+
+- **Paced at about 4,500 ops/s:** median add around 0.8 µs, p99 around 11 µs.
+- **Stress mode:** roughly 1.3 million operations per second sustained over 5 seconds, peaking above 2 million, while the book grows to about a million resting orders. Median call times stay under a microsecond for most operation types.
+- **FillOrKill is the slowest operation.** Its fill check walks every price level, so its tail is much longer than the others.
+
+### Limitations to know about
+
+- Latency is measured around the engine call and **includes time spent waiting for the engine lock**. The UI's own book snapshot (`GetOrderInfos`) takes that lock and walks every resting order, so with hundreds of thousands of resting orders it adds stalls to the latency tail and the max column. The footer of the performance panel notes this.
+- The simulator cannot tell whether a modify hit an order that was already filled, so such a modify is shown as a plain `MODIFY`.
+- Percentiles come from a log-linear histogram with about 12% bucket width, so p50/p99/p99.9 are accurate to roughly that much; `max` is exact.
+- A viewer's charts start empty when it attaches.
 
 ---
 
@@ -46,7 +203,7 @@ Clean, extensible C++20 design<br>
 
 ```
 orderbook/
-├── main.cpp                          # Application entry point
+├── main.cpp                          # Minimal engine entry point
 ├── Orderbook.h                       # Core orderbook interface
 ├── Orderbook.cpp                     # Orderbook implementation
 ├── Order.h                           # Order class definition
@@ -59,14 +216,20 @@ orderbook/
 ├── OrderbookLevelInfos.h             # Bid/Ask level aggregation
 ├── Constants.h                       # Global constants
 ├── Usings.h                          # Type aliases
-├── CMakeLists.txt                    # Build configuration
-├── CMake build configuration files
-└── OrderbookTest/                    # Comprehensive test suite
+├── CMakeLists.txt                    # Build: Orderbook, OrderbookTest, OrderbookTUI
+├── Tui/                              # Terminal market view
+│   ├── main.cpp                      # Dashboard, graphs page, host and viewer modes
+│   ├── Simulator.h                   # Synthetic order flow and per-call timing
+│   ├── Stats.h                       # Latency histogram and shared statistics
+│   └── Remote.h                      # Snapshot wire format and Unix-socket server
+├── docs/media/                       # Screenshots, demo GIF and MP4 used in this README
+└── OrderbookTest/                    # Test suite
     ├── test.cpp                      # Google Test test cases
     ├── pch.h/pch.cpp                 # Precompiled headers
-    └── TestFiles/                    # Test data files
+    └── TestFiles/                    # Scenario files (one per test)
         ├── Cancel_Success.txt
         ├── Match_FillAndKill.txt
+        ├── Match_FillAndKill_Remainder.txt
         ├── Match_FillOrKill_Hit.txt
         ├── Match_FillOrKill_Miss.txt
         ├── Match_GoodTillCancel.txt
@@ -108,7 +271,7 @@ std::unordered_map<Price, LevelData> data_;
 
 #### Internal Features:
 
-- **Automatic Pruning**: Background thread that prunes GoodForDay orders at 16:00 UTC daily
+- **Automatic Pruning**: Background thread that prunes GoodForDay orders at 16:00 local time daily
 - **Thread-Safe Access**: All operations protected by mutex
 - **Order Matching**: Implements price-time priority matching algorithm
 - **Level Data Tracking**: Maintains quantity and count at each price level
@@ -287,7 +450,7 @@ auto trades = orderbook.AddOrder(order);
 
 ### 4. **GoodForDay (GFD)**
 
-Orders automatically expire at end of trading day (16:00 UTC).
+Orders automatically expire at end of trading day (16:00 local time).
 
 **Characteristics:**
 
@@ -299,7 +462,7 @@ Orders automatically expire at end of trading day (16:00 UTC).
 **Example:**
 
 ```cpp
-// Sell 200 shares at price 75 - expires at 16:00 UTC today
+// Sell 200 shares at price 75 - expires at 16:00 local time today
 auto order = std::make_shared<Order>(
     OrderType::GoodForDay,
     12348,
@@ -309,7 +472,7 @@ auto order = std::make_shared<Order>(
 );
 
 auto trades = orderbook.AddOrder(order);
-// If not filled by 16:00 UTC today:
+// If not filled by 16:00 local time today:
 //   - Remaining quantity automatically cancelled
 //   - Background pruning thread handles expiration
 //   - New order can be added tomorrow with same ID
@@ -818,52 +981,49 @@ int main() {
 
 ### Requirements
 
-- **C++20 compiler** (GCC 10+, Clang 12+, MSVC 2019+)
-- **CMake 3.20+**
-- **Make or Ninja** build system
+- **A C++26-capable compiler**: a recent Clang (developed on Apple Clang 21) or GCC 14+. The code uses `std::format`, so the standard library must support it
+- **CMake 3.25+** (the first version that accepts `CXX_STANDARD 26`)
+- **Make or Ninja**
+- For the terminal view: macOS or Linux. FTXUI and googletest are downloaded by CMake on first configure, so the first build needs network access
 
 ### Build Steps
 
-#### On macOS/Linux:
-
 ```bash
-cd /Users/sonnie/Dev/orderbook
-mkdir build
-cd build
-cmake ..
-make
-```
-
-#### Run the application:
-
-```bash
-./Orderbook
-```
-
-#### On Windows (with MSVC):
-
-```bash
+git clone https://github.com/Expressoouu/orderbook.git
 cd orderbook
-mkdir build
-cd build
-cmake ..
-cmake --build . --config Release
+cmake -S . -B build
+cmake --build build
+```
+
+This builds three targets:
+
+| Target | What it is |
+| --- | --- |
+| `Orderbook` | The engine's small entry point (`main.cpp`) |
+| `OrderbookTest` | The Google Test suite (see [Testing](#testing)) |
+| `OrderbookTUI` | The [terminal market view](#terminal-market-view). Not built on Windows |
+
+```bash
+./build/OrderbookTUI          # the live terminal view
+```
+
+On Windows (MSVC) the engine and tests build, the terminal view is skipped:
+
+```bash
+cmake -S . -B build
+cmake --build build --config Release
 ```
 
 ### Build Configurations
 
+The build defaults to **Release**, because latency figures from an unoptimised build mean nothing. To override it:
+
 ```bash
-# Debug build with symbols
-cmake -DCMAKE_BUILD_TYPE=Debug ..
-make
-
-# Release build with optimizations
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make
-
-# With verbose output
-make VERBOSE=1
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug   # symbols, no optimisation
+cmake --build build --verbose
 ```
+
+After changing any source file, run `cmake --build build` again. A previously built `./build/OrderbookTUI` does not update itself.
 
 ---
 
@@ -877,6 +1037,7 @@ Test cases are organized by functionality:
 
 - **Cancel_Success.txt** - Tests successful order cancellation
 - **Match_FillAndKill.txt** - Tests FillAndKill order behavior
+- **Match_FillAndKill_Remainder.txt** - Regression test: a FillAndKill that only partly fills must have its remainder cancelled (this used to deadlock the engine)
 - **Match_FillOrKill_Hit.txt** - Tests successful FillOrKill execution
 - **Match_FillOrKill_Miss.txt** - Tests FillOrKill rejection
 - **Match_GoodTillCancel.txt** - Tests GoodTillCancel order persistence
@@ -897,17 +1058,14 @@ R <AllCount> <BidCount> <AskCount>                  # Result assertion
 ### Running Tests
 
 ```bash
-# Build with tests
-cd build
-cmake ..
-make
+cmake -S . -B build
+cmake --build build
 
-# Run all tests
-ctest --verbose
-
-# Run specific test
-ctest -R "TestName" --verbose
+# Run all tests (ctest runs them from OrderbookTest/, where TestFiles/ lives)
+cd build && ctest --output-on-failure
 ```
+
+The test binary reads `TestFiles/` relative to the working directory, so if you run `OrderbookTest` by hand, run it from the `OrderbookTest/` folder. Result lines in the scenario files must be the very last bytes of the file, with no trailing newline.
 
 ### Example Test Execution
 
@@ -1026,11 +1184,13 @@ A dedicated thread prunes GoodForDay orders:
 std::thread ordersPruneThread_;
 
 void PruneGoodForDayOrders() {
-    // Calculates time until market close (16:00 UTC)
+    // Calculates time until market close (16:00 local time)
     // Waits for expiration time
     // Automatically cancels all GFD orders
 }
 ```
+
+Read methods (`Size()` and `GetOrderInfos()`) take the same lock, so a display thread can read the book while another thread trades.
 
 ### Usage Example
 
@@ -1083,17 +1243,19 @@ addThread2.join();
 
 | Operation    | Time Complexity     | Notes                                                       |
 | ------------ | ------------------- | ----------------------------------------------------------- |
-| Add Order    | O(log n) + matching | Matching is typically O(1) to O(m) where m = matched orders |
+| Add Order    | O(log n) + matching | Matching is typically O(1) to O(m) where m = matched orders. A FillOrKill also scans every price level first |
 | Cancel Order | O(log n)            | Hash lookup + tree removal                                  |
 | Modify Order | O(log n)            | Cancel + add new order                                      |
-| Get Snapshot | O(p)                | p = number of price levels                                  |
+| Get Snapshot | O(n)                | n = resting orders: each level's quantity is summed on demand |
 | Size Query   | O(1)                | Direct map size                                             |
 
 ### Scalability
 
-- **1M Orders**: ~1ms operations
-- **10M Orders**: ~5-10ms operations
-- **100M Orders**: Limited by available memory
+Measured with the [terminal market view](#measured-performance) on a MacBook Air, Release build:
+
+- **Throughput:** roughly 1.3 million operations per second sustained in stress mode, peaking above 2 million, with the book growing to about a million resting orders.
+- **Per-call latency:** median under a microsecond for most operations; the tail (p99.9, max) is dominated by lock waits and by order types that touch many levels (FillOrKill, large market orders).
+- **Snapshots are the cost to watch:** `GetOrderInfos()` is linear in the number of resting orders and holds the lock while it runs.
 
 ---
 
@@ -1215,8 +1377,8 @@ Possible improvements:
 - [ ] Order book snapshots and history
 - [ ] Advanced order types (Stop, Iceberg, etc.)
 - [ ] Multi-asset support
-- [ ] **Performance metrics and monitoring**
-- [ ] Order book visualization
+- [x] **Performance metrics and monitoring** (latency percentiles, throughput, integrity check; see [Terminal Market View](#terminal-market-view))
+- [x] Order book visualization (live depth ladder, trade tape and charts in the terminal)
 - [ ] Backtesting framework integration
 
 ---
