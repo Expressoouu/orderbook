@@ -2,6 +2,9 @@
 
 #include "TradeInfo.h"
 
+// A single match between a bid and an ask.
+// Each side reports its own order price, so the two prices can differ when a
+// resting order is crossed by a better-priced incoming one.
 class Trade
 {
 public:

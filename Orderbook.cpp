@@ -7,10 +7,11 @@
 void Orderbook::PruneGoodForDayOrders()
 {    
     using namespace std::chrono;
-    const auto end = hours(16);
+    const auto end = hours(16); // Market close: GoodForDay orders expire at 16:00 local time.
 
 	while (true)
 	{
+		// Work out the next 16:00 (today, or tomorrow if it has already passed).
 		const auto now = system_clock::now();
 		const auto now_c = system_clock::to_time_t(now);
 		std::tm now_parts;
@@ -25,16 +26,19 @@ void Orderbook::PruneGoodForDayOrders()
 		now_parts.tm_sec = 0;
 
 		auto next = system_clock::from_time_t(mktime(&now_parts));
+		// Small margin so we wake just after 16:00, not just before it.
 		auto till = next - now + milliseconds(100);
 
 		{
 			std::unique_lock ordersLock{ ordersMutex_ };
 
+			// Sleep until 16:00. Being woken early (no_timeout) means the destructor asked us to stop.
 			if (shutdown_.load(std::memory_order_acquire) ||
 				shutdownConditionVariable_.wait_for(ordersLock, till) == std::cv_status::no_timeout)
 				return;
 		}
 
+		// Collect GoodForDay ids first, then cancel them, so the lock is not held while scanning.
 		OrderIds orderIds;
 
 		{
@@ -55,6 +59,7 @@ void Orderbook::PruneGoodForDayOrders()
 	}
 }
 
+// Cancels every given id under a single lock acquisition.
 void Orderbook::CancelOrders(OrderIds orderIds)
 {
 	std::scoped_lock ordersLock{ ordersMutex_ };
@@ -63,8 +68,11 @@ void Orderbook::CancelOrders(OrderIds orderIds)
 		CancelOrderInternal(orderId);
 }
 
+// Removes the order from the id index and its price level, dropping the level if it empties.
+// Caller must hold ordersMutex_.
 void Orderbook::CancelOrderInternal(OrderId orderId)
 {
+	// Unknown ids are ignored.
 	if (!orders_.contains(orderId))
 		return;
 
@@ -91,6 +99,7 @@ void Orderbook::CancelOrderInternal(OrderId orderId)
 	OnOrderCancelled(order);
 }
 
+// Level bookkeeping hooks: remove/add/match adjust the per-price totals in data_.
 void Orderbook::OnOrderCancelled(OrderPointer order)
 {
 	UpdateLevelData(order->GetPrice(), order->GetRemainingQuantity(), LevelData::Action::Remove);
@@ -106,6 +115,9 @@ void Orderbook::OnOrderMatched(Price price, Quantity quantity, bool isFullyFille
 	UpdateLevelData(price, quantity, isFullyFilled ? LevelData::Action::Remove : LevelData::Action::Match);
 }
 
+// Adjusts the per-price order count and quantity. Add increments both; Remove and Match
+// subtract the quantity, and only Remove also decrements the order count.
+// The entry is erased once no orders remain at that price.
 void Orderbook::UpdateLevelData(Price price, Quantity quantity, LevelData::Action action)
 {
 	auto& data = data_[price];
@@ -124,11 +136,14 @@ void Orderbook::UpdateLevelData(Price price, Quantity quantity, LevelData::Actio
 		data_.erase(price);
 }
 
+// FillOrKill check: walks price levels that are at or better than the order's limit and
+// sums their quantity until the requested amount is covered.
 bool Orderbook::CanFullyFill(Side side, Price price, Quantity quantity) const
 {
 	if (!CanMatch(side, price))
 		return false;
 
+	// The best opposite price; levels on the wrong side of it are skipped.
 	std::optional<Price> threshold;
 
 	if (side == Side::Buy)
@@ -149,10 +164,12 @@ bool Orderbook::CanFullyFill(Side side, Price price, Quantity quantity) const
 			(side == Side::Sell && threshold.value() < levelPrice))
 			continue;
 
+		// Skip levels worse than the order's limit price.
 		if ((side == Side::Buy && levelPrice > price) ||
 			(side == Side::Sell && levelPrice < price))
 			continue;
 
+		// Enough here to finish the order; otherwise consume this level and keep going.
 		if (quantity <= levelData.quantity_)
 			return true;
 
@@ -162,6 +179,7 @@ bool Orderbook::CanFullyFill(Side side, Price price, Quantity quantity) const
 	return false;
 }
 
+// An order crosses the book if a buy is at or above the best ask, or a sell is at or below the best bid.
 bool Orderbook::CanMatch(Side side, Price price) const
 {
 	if (side == Side::Buy)
@@ -182,6 +200,8 @@ bool Orderbook::CanMatch(Side side, Price price) const
 	}
 }
 
+// Repeatedly matches the best bid against the best ask while they cross. Within a level, orders
+// fill oldest first (price-time priority). Caller must hold ordersMutex_.
 Trades Orderbook::MatchOrders()
 {
 	Trades trades;
@@ -203,11 +223,13 @@ Trades Orderbook::MatchOrders()
 			auto bid = bids.front();
 			auto ask = asks.front();
 
+			// Trade size is the smaller of the two remaining quantities.
 			Quantity quantity = std::min(bid->GetRemainingQuantity(), ask->GetRemainingQuantity());
 
 			bid->Fill(quantity);
 			ask->Fill(quantity);
 
+			// Fully filled orders leave both the queue and the id index.
 			if (bid->IsFilled())
 			{
 				bids.pop_front();
@@ -221,6 +243,7 @@ Trades Orderbook::MatchOrders()
 			}
 
 
+			// Each side records its own order's price.
 			trades.push_back(Trade{
 				TradeInfo{ bid->GetOrderId(), bid->GetPrice(), quantity },
 				TradeInfo{ ask->GetOrderId(), ask->GetPrice(), quantity } 
@@ -230,6 +253,7 @@ Trades Orderbook::MatchOrders()
 			OnOrderMatched(ask->GetPrice(), quantity, ask->IsFilled());
 		}
 
+        // Drop price levels that emptied.
         if (bids.empty())
         {
             bids_.erase(bidPrice);
@@ -243,6 +267,9 @@ Trades Orderbook::MatchOrders()
         }
 	}
 
+	// After matching, a FillAndKill order left at the top of the book found no counterparty,
+	// so cancel it. Only the best level's front order is checked: an unmatched FillAndKill
+	// sits at the best level, since it was only accepted if it could cross.
 	if (!bids_.empty())
 	{
 		auto& [_, bids] = *bids_.begin();
@@ -262,22 +289,32 @@ Trades Orderbook::MatchOrders()
 	return trades;
 }
 
+// Starts the prune thread. It is the last member declared, so everything it uses already exists.
 Orderbook::Orderbook() : ordersPruneThread_{ [this] { PruneGoodForDayOrders(); } } { }
 
 Orderbook::~Orderbook()
 {
-    shutdown_.store(true, std::memory_order_release);
+	{
+		// Set under the mutex so the prune thread can't miss the wakeup between its check and wait.
+		std::scoped_lock ordersLock{ ordersMutex_ };
+		shutdown_.store(true, std::memory_order_release);
+	}
 	shutdownConditionVariable_.notify_one();
 	ordersPruneThread_.join();
 }
 
+// Validates and prices the order, queues it at its level, then matches. Orders that fail a
+// check are dropped and return no trades.
 Trades Orderbook::AddOrder(OrderPointer order)
 {
 	std::scoped_lock ordersLock{ ordersMutex_ };
 
+	// Ignore duplicate ids.
 	if (orders_.contains(order->GetOrderId()))
 		return { };
 
+	// Market order: price it at the worst opposite level so it can sweep the book, then treat it
+	// as GoodTillCancel. With nothing on the opposite side it is rejected.
 	if (order->GetOrderType() == OrderType::Market)
 	{
 		if (order->GetSide() == Side::Buy && !asks_.empty())
@@ -294,12 +331,14 @@ Trades Orderbook::AddOrder(OrderPointer order)
 			return { };
 	}
 
+	// FillAndKill needs something to cross against; FillOrKill needs enough quantity to fill fully.
 	if (order->GetOrderType() == OrderType::FillAndKill && !CanMatch(order->GetSide(), order->GetPrice()))
 		return { };
 
 	if (order->GetOrderType() == OrderType::FillOrKill && !CanFullyFill(order->GetSide(), order->GetPrice(), order->GetInitialQuantity()))
 		return { };
 
+	// Append to the level's queue (back = lowest time priority) and remember its position.
 	OrderPointers::iterator iterator;
 
 	if (order->GetSide() == Side::Buy)
@@ -330,6 +369,8 @@ void Orderbook::CancelOrder(OrderId orderId)
 	CancelOrderInternal(orderId);
 }
 
+// Modify is cancel + re-add with the same order type, so the order goes to the back of its queue.
+// The lock is released between the two steps, so another thread can act in between.
 Trades Orderbook::ModifyOrder(OrderModify order)
 {
 	OrderType orderType;
@@ -354,6 +395,8 @@ std::size_t Orderbook::Size() const
 	return orders_.size(); 
 }
 
+// Builds aggregated bid/ask levels, summing remaining quantity per price.
+// Does not take ordersMutex_, so call it only when no other thread is modifying the book.
 OrderbookLevelInfos Orderbook::GetOrderInfos() const
 {
 	LevelInfos bidInfos, askInfos;

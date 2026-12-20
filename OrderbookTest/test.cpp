@@ -1,9 +1,16 @@
 #include "pch.h"
 
+// Include the .cpp directly so the tests build without linking the main target.
 #include "../Orderbook.cpp"
 
 namespace googletest = ::testing;
 
+// Scripted test input: each line of a TestFiles/*.txt is an action (A/M/C) except the last,
+// which is the expected result (R). Files look like:
+//   A B GoodTillCancel 100 10 1   -> Add: side type price quantity id
+//   M 1 S 100 10                  -> Modify: id side price quantity
+//   C 1                           -> Cancel: id
+//   R 1 1 0                       -> Expect: total orders, bid levels, ask levels
 enum class ActionType
 {
     Add,
@@ -11,6 +18,7 @@ enum class ActionType
     Modify,
 };
 
+// One parsed action. Which fields are set depends on type_.
 struct Information
 {
     ActionType type_;
@@ -23,6 +31,7 @@ struct Information
 
 using Informations = std::vector<Information>;
 
+// Expected book state after all actions have run.
 struct Result
 {
     std::size_t allCount_;
@@ -32,9 +41,11 @@ struct Result
 
 using Results = std::vector<Result>;
 
+// Parses a test file into its actions and expected result.
 struct InputHandler
 {
 private:
+    // Parses an unsigned number; rejects negatives.
     std::uint32_t ToNumber(const std::string_view& str) const
     {
         std::int64_t value{};
@@ -44,6 +55,7 @@ private:
         return static_cast<std::uint32_t>(value);
     }
 
+    // Parses an 'R <all> <bids> <asks>' line. Returns false if the line isn't a result.
     bool TryParseResult(const std::string_view& str, Result& result) const
     {
         if (str.at(0) != 'R')
@@ -57,6 +69,7 @@ private:
         return true;
     }
 
+    // Parses an A/M/C action line. Returns false for an unrecognised line.
     bool TryParseInformation(const std::string_view& str, Information& action) const
     {
         auto value = str.at(0);
@@ -88,6 +101,7 @@ private:
         return true;
     }
 
+    // Splits on a single-character delimiter; the last column runs to the end of the string.
     std::vector<std::string_view> Split(const std::string_view& str, char delimeter) const
     {
         std::vector<std::string_view> columns;
@@ -153,6 +167,7 @@ private:
     }
 
 public:
+    // Reads the whole file: actions first, then exactly one result line at the end.
     std::tuple<Informations, Result> GetInformations(const std::filesystem::path& path) const
     {
         Informations actions;
@@ -199,6 +214,8 @@ public:
 };
 
 
+// One parameterised test; each parameter is a file name inside TestFiles/.
+// TestFolderPath is relative to the working directory, so run from OrderbookTest/ (ctest does).
 class OrderbookTestsFixture : public googletest::TestWithParam<const char*> 
 {
 private:
@@ -216,6 +233,7 @@ TEST_P(OrderbookTestsFixture, OrderbookTestSuite)
     InputHandler handler;
     const auto [actions, result] = handler.GetInformations(file);
 
+    // Helpers that turn parsed actions into the objects the book takes.
     auto GetOrder = [](const Information& action)
     {
         return std::make_shared<Order>(

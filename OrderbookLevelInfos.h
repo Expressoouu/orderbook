@@ -2,6 +2,8 @@
 
 #include "LevelInfo.h"
 
+// Snapshot of the whole book: bid levels and ask levels, each best price first.
+// Returned by value, so it does not change after being taken.
 class OrderbookLevelInfos
 {
 public:
