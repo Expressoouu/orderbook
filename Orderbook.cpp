@@ -275,7 +275,7 @@ Trades Orderbook::MatchOrders()
 		auto& [_, bids] = *bids_.begin();
 		auto& order = bids.front();
 		if (order->GetOrderType() == OrderType::FillAndKill)
-			CancelOrder(order->GetOrderId());
+			CancelOrderInternal(order->GetOrderId());
 	}
 
 	if (!asks_.empty())
@@ -283,7 +283,7 @@ Trades Orderbook::MatchOrders()
 		auto& [_, asks] = *asks_.begin();
 		auto& order = asks.front();
 		if (order->GetOrderType() == OrderType::FillAndKill)
-			CancelOrder(order->GetOrderId());
+			CancelOrderInternal(order->GetOrderId());
 	}
 
 	return trades;
@@ -396,9 +396,11 @@ std::size_t Orderbook::Size() const
 }
 
 // Builds aggregated bid/ask levels, summing remaining quantity per price.
-// Does not take ordersMutex_, so call it only when no other thread is modifying the book.
+// Takes ordersMutex_, so it is safe to call while other threads add or cancel orders.
 OrderbookLevelInfos Orderbook::GetOrderInfos() const
 {
+	std::scoped_lock ordersLock{ ordersMutex_ };
+
 	LevelInfos bidInfos, askInfos;
 	bidInfos.reserve(orders_.size());
 	askInfos.reserve(orders_.size());

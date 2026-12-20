@@ -288,9 +288,10 @@ TEST_P(OrderbookTestsFixture, OrderbookTestSuite)
     ASSERT_EQ(orderbookInfos.GetAsks().size(), result.askCount_);
 }
 
-INSTANTIATE_TEST_CASE_P(Tests, OrderbookTestsFixture, googletest::ValuesIn({
+INSTANTIATE_TEST_SUITE_P(Tests, OrderbookTestsFixture, googletest::ValuesIn({
     "Match_GoodTillCancel.txt",
     "Match_FillAndKill.txt",
+    "Match_FillAndKill_Remainder.txt", // Regression: leftover FillAndKill used to self-deadlock.
     "Match_FillOrKill_Hit.txt",
     "Match_FillOrKill_Miss.txt",
     "Cancel_Success.txt",
